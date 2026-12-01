@@ -17,6 +17,13 @@ class ScrapeRequest(BaseModel):
         return self
 
 
+MUSIC_PLAYLIST_PAGE_SIZE = 50
+
+
+class MusicPlaylistPageRequest(ScrapeRequest):
+    offset: int = Field(default=0, ge=0, le=100_000)
+
+
 class MediaItem(BaseModel):
     """A single item within a carousel."""
     index: int

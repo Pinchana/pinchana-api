@@ -18,10 +18,12 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
+import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pinchana_core.models import MUSIC_PLAYLIST_PAGE_SIZE
 
 from .schemas import ScrapeV1Response
 
@@ -30,6 +32,8 @@ MAX_BYTES = 2 * 1024**3
 JOB_TTL = 15 * 60
 JOB_TIMEOUT = 30 * 60
 MAX_JOBS = 8
+MUSIC_PLATFORMS = {"spotify", "deezer", "soundcloud", "ytmusic"}
+MUSIC_SHORT_HOSTS = {"on.soundcloud.com", "deezer.page.link", "link.deezer.com"}
 
 HOSTS = {
     "youtube.com": "youtube", "www.youtube.com": "youtube", "m.youtube.com": "youtube",
@@ -73,6 +77,66 @@ def is_collection(url: str) -> bool:
     return False
 
 
+class MusicPlaylist(BaseModel):
+    title: str
+    urls: list[HttpUrl | None] = Field(min_length=1, max_length=MUSIC_PLAYLIST_PAGE_SIZE)
+    has_more: bool
+
+
+async def resolve_music_short_link(url: str, client: httpx.AsyncClient) -> str:
+    platform = platform_for(url)
+    for _ in range(5):
+        if urlsplit(url).hostname not in MUSIC_SHORT_HOSTS:
+            return url
+        try:
+            response = await client.head(url, follow_redirects=False, timeout=5)
+        except httpx.RequestError as exc:
+            raise HTTPException(503, "Could not resolve music short link") from exc
+        location = response.headers.get("location")
+        if not response.is_redirect or not location:
+            break
+        url = urljoin(url, location)
+        if platform_for(url) != platform:
+            break
+    raise HTTPException(400, "Could not resolve music short link")
+
+
+async def spotify_embed_page(url: str, offset: int, client: httpx.AsyncClient) -> tuple[str, list[str | None]]:
+    identifier = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
+    html = bytearray()
+    try:
+        async with client.stream(
+            "GET", f"https://open.spotify.com/embed/playlist/{identifier}",
+            timeout=10, follow_redirects=False,
+        ) as response:
+            if response.status_code != 200:
+                raise HTTPException(403, "Spotify playlist is unavailable")
+            async for chunk in response.aiter_bytes():
+                html.extend(chunk)
+                if len(html) > 4 * 1024**2:
+                    raise HTTPException(502, "Spotify embed response is too large")
+    except httpx.RequestError as exc:
+        raise HTTPException(503, "Could not read the public Spotify embed") from exc
+
+    data = re.search(rb'<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
+    try:
+        entity = json.loads(data[1])["props"]["pageProps"]["state"]["data"]["entity"] if data else None
+        if not isinstance(entity, dict) or entity.get("uri") != f"spotify:playlist:{identifier}":
+            raise ValueError("unexpected playlist")
+        items = entity["trackList"]
+        if not isinstance(items, list):
+            raise ValueError("invalid track list")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(403, "Spotify playlist is unavailable") from exc
+
+    urls = []
+    for item in items[offset:offset + MUSIC_PLAYLIST_PAGE_SIZE + 1]:
+        uri = item.get("uri") if isinstance(item, dict) else None
+        track = re.fullmatch(r"spotify:track:([A-Za-z0-9]+)", uri) if isinstance(uri, str) else None
+        urls.append(f"https://open.spotify.com/track/{track[1]}" if track else None)
+    return str(entity.get("title") or entity.get("name") or "Playlist"), urls
+
+
 class PlaylistRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     url: HttpUrl | None = None
@@ -95,14 +159,32 @@ class PlaylistRequest(BaseModel):
         return self
 
 
-async def extract_collection(url: str, directory: Path) -> tuple[str, list[str]]:
+def _collection_entry_url(entry: dict, platform: str) -> str:
+    if not isinstance(entry, dict):
+        raise ValueError("invalid playlist entry")
+    if platform in {"youtube", "ytmusic"}:
+        identifier = entry.get("id")
+        if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", identifier):
+            raise ValueError("invalid video ID")
+        host = "music.youtube.com" if platform == "ytmusic" else "www.youtube.com"
+        return f"https://{host}/watch?v={identifier}"
+    candidate = entry.get("webpage_url") or entry.get("url")
+    if not isinstance(candidate, str) or platform_for(candidate) != platform:
+        raise ValueError("playlist contains an unsupported URL")
+    return candidate
+
+
+async def extract_collection(url: str, directory: Path, *, offset: int | None = None) -> tuple[str, list[str | None]]:
     """Metadata-only extraction; downloads still go through platform modules."""
     output = directory / "playlist.json"
+    start = (offset or 0) + 1
+    limit = MAX_ITEMS if offset is None else MUSIC_PLAYLIST_PAGE_SIZE
     with output.open("wb") as stream:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "yt_dlp", "--ignore-config", "--flat-playlist",
             "--dump-single-json", "--skip-download", "--yes-playlist", "--no-warnings",
-            "--playlist-end", str(MAX_ITEMS + 1), "--socket-timeout", "15", "--retries", "1",
+            "--playlist-start", str(start), "--playlist-end", str(start + limit),
+            "--socket-timeout", "15", "--retries", "1",
             "--use-extractors", "youtube.*,soundcloud.*,tiktok.*", "--", url,
             stdout=stream, stderr=asyncio.subprocess.DEVNULL,
         )
@@ -119,24 +201,20 @@ async def extract_collection(url: str, directory: Path) -> tuple[str, list[str]]
         entries = payload["entries"]
         if not isinstance(entries, list) or not entries:
             raise ValueError("empty playlist")
-        if len(entries) > MAX_ITEMS or (payload.get("playlist_count") or 0) > MAX_ITEMS:
+        if offset is None and (len(entries) > MAX_ITEMS or (payload.get("playlist_count") or 0) > MAX_ITEMS):
             raise HTTPException(400, f"Playlists are limited to {MAX_ITEMS} items")
         urls = []
         source_platform = platform_for(url)
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ValueError("invalid playlist entry")
-            candidate = entry.get("webpage_url") or entry.get("url")
-            # Flat YouTube entries can contain only a video ID.
-            if source_platform in {"youtube", "ytmusic"}:
-                identifier = entry.get("id")
-                if not re.fullmatch(r"[A-Za-z0-9_-]{11}", identifier or ""):
-                    raise ValueError("invalid video ID")
-                host = "music.youtube.com" if source_platform == "ytmusic" else "www.youtube.com"
-                candidate = f"https://{host}/watch?v={identifier}"
-            if not isinstance(candidate, str) or platform_for(candidate) != source_platform:
-                raise ValueError("playlist contains an unsupported URL")
-            urls.append(candidate)
+        for entry in entries[:limit + 1]:
+            try:
+                candidate = _collection_entry_url(entry, source_platform)
+                if offset is not None and is_collection(candidate):
+                    raise ValueError("nested playlist entry")
+                urls.append(candidate)
+            except (ValueError, HTTPException):
+                if offset is None:
+                    raise
+                urls.append(None)
         return str(payload.get("title") or "Playlist"), urls
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(400, "Playlist is empty or contains unavailable items") from exc

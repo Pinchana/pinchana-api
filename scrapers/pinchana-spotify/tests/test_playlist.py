@@ -2,11 +2,26 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
-from pinchana_core.models import ScrapeRequest
+from pinchana_core.models import MusicPlaylistPageRequest, ScrapeRequest
 from pinchana_spotify.main import playlist_metadata
 
 
 class SpotifyPlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_page_advances_past_unavailable_track_and_requests_lookahead(self):
+        client = Mock()
+        client.playlist.return_value = {"name": "Playlist"}
+        client.playlist_items.side_effect = [
+            {"items": [{"track": None}] + [{"item": {"id": f"track{i}"}} for i in range(51, 100)], "next": "next"},
+            {"items": [{"item": {"id": "track100"}}], "next": "next"},
+        ]
+        with patch("pinchana_spotify.main._get_spotify_client", return_value=client):
+            result = await playlist_metadata(MusicPlaylistPageRequest(url="https://open.spotify.com/playlist/abc", offset=50))
+        self.assertEqual([call.kwargs for call in client.playlist_items.call_args_list], [
+            {"limit": 50, "offset": 50}, {"limit": 1, "offset": 100},
+        ])
+        self.assertIsNone(result["urls"][0])
+        self.assertEqual(len(result["urls"]), 51)
+
     async def test_all_pages_and_both_item_wrappers(self):
         client = Mock()
         client.playlist.return_value = {"name": "Playlist"}

@@ -16,7 +16,7 @@ import deezer
 from fastapi import APIRouter, FastAPI, HTTPException
 from ytmusicapi import YTMusic
 
-from pinchana_core.models import ScrapeRequest, ScrapeResponse
+from pinchana_core.models import MUSIC_PLAYLIST_PAGE_SIZE, MusicPlaylistPageRequest, ScrapeRequest, ScrapeResponse
 from pinchana_core.music import MusicDownloader, MusicDownloadError, RateLimitError
 from pinchana_core.plugins import ScraperPlugin, registry
 from pinchana_core.storage import MediaStorage
@@ -202,16 +202,24 @@ async def playlist_metadata(request: ScrapeRequest):
     if parsed.hostname not in {"deezer.com", "www.deezer.com"} or not match:
         raise HTTPException(400, "Invalid Deezer playlist URL")
     kind, identifier = match.groups()
+    paged = isinstance(request, MusicPlaylistPageRequest)
 
     def listing():
         collection = (dz_downloader.dz.get_playlist(int(identifier)) if kind == "playlist"
                       else dz_downloader.dz.get_album(int(identifier)))
-        tracks = list(islice(collection.get_tracks(), 101))
-        if len(tracks) > 100:
+        tracks = list(islice(
+            collection.get_tracks(params={"index": request.offset, "limit": MUSIC_PLAYLIST_PAGE_SIZE + 1})
+            if paged else collection.get_tracks(),
+            MUSIC_PLAYLIST_PAGE_SIZE + 1 if paged else 101,
+        ))
+        if not paged and len(tracks) > 100:
             raise HTTPException(400, "Playlists are limited to 100 items")
         urls = []
         for track in tracks:
-            if not str(track.id).isdigit():
+            if not str(getattr(track, "id", None)).isdigit():
+                if paged:
+                    urls.append(None)
+                    continue
                 raise HTTPException(400, "Playlist contains an unavailable track")
             urls.append(f"https://www.deezer.com/track/{track.id}")
         return {"title": collection.title, "urls": urls}

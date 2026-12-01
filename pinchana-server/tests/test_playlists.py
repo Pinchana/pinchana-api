@@ -3,6 +3,7 @@ import json
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -267,6 +268,55 @@ def test_mobile_claims_cannot_own_web_playlists():
     with pytest.raises(HTTPException) as failure:
         main._playlist_owner({"typ": "mobile_access", "sub": "installation", "jti": "token"})
     assert failure.value.status_code == 401
+
+
+def test_bot_music_playlist_returns_ordered_pages_to_telegram_clients(monkeypatch):
+    monkeypatch.setenv("PINCHANA_API_KEYS", '{"bot":"bot-key","other":"other-key"}')
+    monkeypatch.setenv("PINCHANA_TELEGRAM_CLIENTS", "bot")
+    url = "https://open.spotify.com/playlist/playlist1"
+    tracks = [f"https://open.spotify.com/track/{index}" for index in range(52)]
+
+    async def list_page(operation, request):
+        assert operation == "playlist"
+        assert str(request.url) == url
+        return {"title": "Playlist", "urls": tracks[request.offset:request.offset + 51]}
+
+    async def run():
+        monkeypatch.setitem(main.modules, "spotify", SimpleNamespace(run=list_page))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            path = "/v1/bot/music-playlists/resolve"
+            response = await client.post(path, headers={"X-API-Key": "other-key"}, json={"url": url})
+            assert response.status_code == 403
+            headers = {"X-API-Key": "bot-key"}
+            response = await client.post(path, headers=headers, json={"url": url})
+            assert response.status_code == 200
+            assert response.json() == {"title": "Playlist", "urls": tracks[:50], "has_more": True}
+            response = await client.post(path, headers=headers, json={"url": url, "offset": 50})
+            assert response.json() == {"title": "Playlist", "urls": tracks[50:], "has_more": False}
+            response = await client.post(path, headers=headers, json={
+                "url": "https://music.apple.com/us/playlist/test/pl.test",
+            })
+            assert response.status_code == 400
+
+    asyncio.run(run())
+
+
+def test_spotify_embed_fallback_preserves_order_for_follow_up_page():
+    tracks = [{"uri": f"spotify:track:track{index}"} for index in range(55)]
+    entity = {"uri": "spotify:playlist:test1", "title": "Playlist", "trackList": tracks}
+    data = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
+
+    def embed(request):
+        assert str(request.url) == "https://open.spotify.com/embed/playlist/test1"
+        return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{json.dumps(data)}</script>')
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(embed)) as client:
+            title, urls = await playlists.spotify_embed_page("https://open.spotify.com/playlist/test1", 50, client)
+        assert title == "Playlist"
+        assert urls == [f"https://open.spotify.com/track/track{index}" for index in range(50, 55)]
+
+    asyncio.run(run())
 
 
 def test_web_routes_reject_api_keys_and_foreign_sessions(tmp_path, monkeypatch):

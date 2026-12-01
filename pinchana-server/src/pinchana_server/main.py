@@ -18,6 +18,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
@@ -28,7 +29,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from pinchana_core.models import ScrapeRequest, ScrapeResponse
+from pinchana_core.models import MUSIC_PLAYLIST_PAGE_SIZE, MusicPlaylistPageRequest, ScrapeRequest, ScrapeResponse
 from pinchana_core.storage import MediaStorage
 from pinchana_core.video_metadata import duration_seconds
 from pinchana_core.vpn import GluetunController, VpnRotationError
@@ -50,7 +51,11 @@ from .gif_conversion import (
 )
 from .mobile_auth import MobileGrantError, MobileGrantStore, MobileInstallation
 from .modules import modules
-from .playlists import PlaylistJobs, PlaylistRequest, extract_collection, platform_for
+from .playlists import (
+    MUSIC_PLATFORMS, MUSIC_SHORT_HOSTS, MusicPlaylist, PlaylistJobs,
+    PlaylistRequest, extract_collection, is_collection, platform_for, resolve_music_short_link,
+    spotify_embed_page,
+)
 from .response_adapter import normalize_inspect_response, normalize_scrape_response
 from .schemas import ApiErrorResponse, InspectV1Response, ScrapeV1Response
 
@@ -96,6 +101,7 @@ cache_sweep_lock = Lock()
 
 forward_client: httpx.AsyncClient | None = None
 playlist_jobs = PlaylistJobs()
+music_playlist_slots = asyncio.Semaphore(2)
 gif_conversion_slots = asyncio.Semaphore(2)
 gif_conversion_sessions: set[str] = set()
 gif_conversion_sessions_lock = asyncio.Lock()
@@ -1671,6 +1677,63 @@ async def _resolve_playlist(url: str, directory: Path) -> tuple[str, list[str]]:
             raise HTTPException(502, "Invalid playlist response")
         return str(payload.get("title") or "Playlist"), urls
     return await extract_collection(url, directory)
+
+
+async def _list_music_playlist_page(platform: str, url: str, offset: int):
+    if platform not in {"spotify", "deezer"}:
+        with tempfile.TemporaryDirectory(prefix="pinchana-music-playlist-") as directory:
+            return await extract_collection(url, Path(directory), offset=offset)
+
+    try:
+        payload = await modules[platform].run("playlist", MusicPlaylistPageRequest(url=url, offset=offset))
+    except HTTPException as exc:
+        if (platform != "spotify" or exc.status_code != 403 or forward_client is None
+                or "/playlist/" not in urlsplit(url).path):
+            raise
+        return await spotify_embed_page(url, offset, forward_client)
+
+    urls = payload.get("urls")
+    if not isinstance(urls, list) or any(
+        item is not None and (not isinstance(item, str) or platform_for(item) != platform or is_collection(item))
+        for item in urls
+    ):
+        raise HTTPException(502, "Invalid playlist response")
+    return str(payload.get("title") or "Playlist"), urls
+
+
+@app.post("/v1/bot/music-playlists/resolve", response_model=MusicPlaylist | None)
+async def resolve_music_playlist(
+    request: MusicPlaylistPageRequest,
+    response: Response,
+    client_name: str = Depends(_require_api_key),
+):
+    if not _is_telegram_client(client_name):
+        raise HTTPException(403, "Not a Telegram client")
+
+    url = str(request.url)
+    platform = platform_for(url)
+    if platform not in MUSIC_PLATFORMS or len(url) > 2048:
+        raise HTTPException(400, "Not a supported music playlist URL")
+    if music_playlist_slots.locked():
+        raise HTTPException(429, "Music playlist lookup is busy")
+
+    response.headers["Cache-Control"] = "no-store"
+    async with music_playlist_slots:
+        if urlsplit(url).hostname in MUSIC_SHORT_HOSTS:
+            if forward_client is None:
+                raise HTTPException(503, "Gateway HTTP client is not ready")
+            url = await resolve_music_short_link(url, forward_client)
+            if not is_collection(url):
+                return None
+        if not is_collection(url):
+            raise HTTPException(400, "Not a supported music playlist URL")
+        title, urls = await _list_music_playlist_page(platform, url, request.offset)
+
+    if not urls:
+        raise HTTPException(404, "Playlist has no available tracks")
+    return MusicPlaylist(
+        title=title, urls=urls[:MUSIC_PLAYLIST_PAGE_SIZE], has_more=len(urls) > MUSIC_PLAYLIST_PAGE_SIZE,
+    )
 
 
 async def _playlist_audio(source: Path, output: Path) -> None:

@@ -16,7 +16,7 @@ from spotipy import Spotify
 from spotipy.oauth2 import SpotifyClientCredentials
 from ytmusicapi import YTMusic
 
-from pinchana_core.models import ScrapeRequest, ScrapeResponse
+from pinchana_core.models import MUSIC_PLAYLIST_PAGE_SIZE, MusicPlaylistPageRequest, ScrapeRequest, ScrapeResponse
 from pinchana_core.music import MusicDownloader, MusicDownloadError, RateLimitError
 from pinchana_core.plugins import ScraperPlugin, registry
 from pinchana_core.storage import MediaStorage
@@ -213,23 +213,31 @@ async def playlist_metadata(request: ScrapeRequest):
     if client is None:
         raise HTTPException(503, "Spotify API credentials not configured")
     kind, identifier = match.groups()
+    paged = isinstance(request, MusicPlaylistPageRequest)
 
     def listing():
         metadata = client.playlist(identifier, fields="name") if kind == "playlist" else client.album(identifier)
         urls = []
-        offset = 0
+        offset = request.offset if paged else 0
         while True:
-            page = (client.playlist_items(identifier, limit=50, offset=offset) if kind == "playlist"
-                    else client.album_tracks(identifier, limit=50, offset=offset))
+            limit = min(50, MUSIC_PLAYLIST_PAGE_SIZE + 1 - len(urls)) if paged else 50
+            page = (client.playlist_items(identifier, limit=limit, offset=offset) if kind == "playlist"
+                    else client.album_tracks(identifier, limit=limit, offset=offset))
             items = page.get("items", [])
             for item in items:
-                track = (item.get("item") or item.get("track")) if kind == "playlist" else item
-                if not track or track.get("is_local") or track.get("type", "track") != "track" or not re.fullmatch(r"[A-Za-z0-9]+", track.get("id") or ""):
+                track = item
+                if kind == "playlist" and isinstance(item, dict):
+                    track = item.get("item") or item.get("track")
+                if (not isinstance(track, dict) or track.get("is_local") or track.get("type", "track") != "track"
+                        or not re.fullmatch(r"[A-Za-z0-9]+", track.get("id") or "")):
+                    if paged:
+                        urls.append(None)
+                        continue
                     raise HTTPException(400, "Playlist contains an unavailable or unsupported track")
                 urls.append(f"https://open.spotify.com/track/{track['id']}")
-                if len(urls) > 100:
+                if not paged and len(urls) > 100:
                     raise HTTPException(400, "Playlists are limited to 100 items")
-            if not page.get("next"):
+            if not page.get("next") or (paged and len(urls) > MUSIC_PLAYLIST_PAGE_SIZE):
                 break
             if not items:
                 raise HTTPException(502, "Invalid Spotify pagination")
@@ -241,6 +249,8 @@ async def playlist_metadata(request: ScrapeRequest):
     except HTTPException:
         raise
     except Exception as exc:
+        if paged and kind == "playlist" and getattr(exc, "http_status", None) in {403, 404}:
+            raise HTTPException(403, "Spotify API does not expose this playlist") from exc
         logger.warning("Spotify playlist listing failed: %s", exc)
         raise HTTPException(503, "Could not read Spotify playlist") from exc
 
