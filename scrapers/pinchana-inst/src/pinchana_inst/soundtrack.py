@@ -64,23 +64,6 @@ def _milliseconds(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def has_licensed_soundtrack(media: dict) -> bool:
-    metadata = media.get("music_metadata")
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("audio_type") == "licensed_music":
-        return True
-    info = metadata.get("music_info")
-    asset = info.get("music_asset_info") if isinstance(info, dict) else None
-    if not isinstance(asset, dict):
-        return False
-    identifier = _id(asset.get("audio_asset_id")) or _id(asset.get("id"))
-    return bool(
-        _text(asset.get("title"))
-        or (identifier and identifier.isdecimal() and identifier.lstrip("0"))
-    )
-
-
 def extract_soundtrack(media: dict) -> InstagramSoundtrack | None:
     metadata = media.get("music_metadata")
     info = metadata.get("music_info") if isinstance(metadata, dict) else None

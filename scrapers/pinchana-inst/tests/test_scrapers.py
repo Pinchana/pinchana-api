@@ -451,7 +451,7 @@ async def test_initial_html_is_primary_for_public_media(
     session = FakeSession(fixture_text(fixture_name))
     scraper = scraper_for_session(session)
 
-    raw = await scraper.extract_media(shortcode)
+    raw = await scraper.extract_media(shortcode, include_soundtrack=False)
 
     assert raw["shortcode"] == shortcode
     assert raw["__typename"] == media_type
@@ -504,7 +504,7 @@ async def test_html_preloader_drives_current_relay_query():
     session = FakeSession(fixture_text("preloader-only-page.html"), graphql_payload=payload)
     scraper = scraper_for_session(session)
 
-    raw = await scraper.extract_media("PRE123")
+    raw = await scraper.extract_media("PRE123", include_soundtrack=False)
 
     assert raw["shortcode"] == "PRE123"
     assert len(session.gets) == 1
@@ -538,7 +538,7 @@ async def test_bundle_operation_is_secondary_self_update_fallback():
     )
     scraper = scraper_for_session(session)
 
-    raw = await scraper.extract_media("BUNDLE123")
+    raw = await scraper.extract_media("BUNDLE123", include_soundtrack=False)
 
     assert raw["shortcode"] == "BUNDLE123"
     assert [url for url, _kwargs in session.gets] == [
@@ -563,14 +563,12 @@ async def test_ambiguous_empty_surface_is_not_claimed_as_restricted():
     assert len(session.gets) == 1
 
 
-@pytest.mark.parametrize(
-    ("fixture_name", "shortcode"), [("image-page.html", "IMG123"), ("carousel-page.html", "CAR123")]
-)
 @pytest.mark.asyncio
-async def test_media_info_enriches_public_posts(fixture_name, shortcode, monkeypatch):
+async def test_media_info_enriches_public_photos(monkeypatch):
     monkeypatch.setenv("INSTAGRAM_SESSION_ID", "test-session")
+    shortcode = "IMG123"
     session = FakeSession(
-        fixture_text(fixture_name, music_metadata={"audio_type": "licensed_music"}),
+        fixture_text("image-page.html"),
         media_info=FakeResponse(payload={"items": [{
             "code": shortcode,
             "music_metadata": {
@@ -639,24 +637,22 @@ async def test_graphql_soundtrack_is_used_when_present(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("music_metadata", "status_code", "response_shortcode", "include_soundtrack", "called", "has_music", "lookup_failed"),
+    ("fixture_name", "shortcode"), [("image-page.html", "IMG123"), ("carousel-page.html", "CAR123")]
+)
+@pytest.mark.parametrize(
+    ("status_code", "matching_post", "provider_has_music", "include_soundtrack", "lookup_failed"),
     [
-        ({"audio_type": "licensed_music"}, 200, "CAR123", True, True, True, False),
-        ({"music_info": {"music_asset_info": {"id": "123"}}}, 200, "CAR123", True, True, True, False),
-        ({"audio_type": "licensed_music"}, 200, "WRONG123", True, True, False, True),
-        ({"audio_type": "licensed_music"}, 429, "CAR123", True, True, False, True),
-        ({"audio_type": "licensed_music"}, 200, "CAR123", False, False, False, False),
-        (None, 200, "CAR123", True, False, False, False),
-        ({"audio_type": None, "music_canonical_id": "0", "music_info": None},
-         200, "CAR123", True, False, False, False),
-        ({"audio_type": "original_sounds", "original_sound_info": {"audio_asset_id": "123"}},
-         200, "CAR123", True, False, False, False),
+        (200, True, True, True, False),
+        (200, True, False, True, False),
+        (200, False, True, True, True),
+        (429, True, True, True, True),
+        (200, True, True, False, False),
     ],
 )
 @pytest.mark.asyncio
-async def test_herascrape_enriches_public_carousels(
-    monkeypatch, music_metadata, status_code, response_shortcode, include_soundtrack,
-    called, has_music, lookup_failed,
+async def test_herascrape_checks_public_photo_posts_without_music_hints(
+    monkeypatch, fixture_name, shortcode, status_code, matching_post,
+    provider_has_music, include_soundtrack, lookup_failed,
 ):
     monkeypatch.delenv("INSTAGRAM_SESSION_ID", raising=False)
     monkeypatch.setenv("HERASCRAPE_API_KEY", "test-key")
@@ -664,9 +660,9 @@ async def test_herascrape_enriches_public_carousels(
 
     def handle(request):
         requests.append(request)
-        return httpx.Response(status_code, json={"status": "success", "data": {
-            "code": response_shortcode,
-            "music_metadata": {"music_info": {
+        data = {"code": shortcode if matching_post else "WRONG123"}
+        if provider_has_music:
+            data["music_metadata"] = {"music_info": {
                 "music_asset_info": {
                     "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
                     "title": "Killshot",
@@ -675,33 +671,70 @@ async def test_herascrape_enriches_public_carousels(
                     "audio_asset_start_time_in_ms": 49090,
                     "overlap_duration_in_ms": 90000,
                 },
-            }},
-        }})
+            }}
+        return httpx.Response(status_code, json={"status": "success", "data": data})
 
     monkeypatch.setattr(
         soundtrack.httpx, "AsyncClient",
         partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)),
     )
-    html = fixture_text("carousel-page.html", music_metadata=music_metadata)
-    session = FakeSession(html.replace('"video_versions":', '"has_audio":true,"video_versions":', 1))
+    html = fixture_text(fixture_name).replace(
+        ',"video_versions":[{"url":"https://cdn.example/two.mp4"}]', "",
+    )
+    session = FakeSession(html)
     scraper = scraper_for_session(session)
-    parsed = scraper.parse_response(await scraper.extract_media("CAR123", include_soundtrack=include_soundtrack))
+    parsed = scraper.parse_response(await scraper.extract_media(shortcode, include_soundtrack=include_soundtrack))
 
-    assert len(parsed["carousel_children"]) == 2
+    assert len(parsed["carousel_children"] or []) == (2 if shortcode == "CAR123" else 0)
     assert len(session.gets) == 1
     assert "authorization" not in session.gets[0][1]["headers"]
-    assert len(requests) == int(called)
+    assert len(requests) == int(include_soundtrack)
     if requests:
         request = requests[0]
-        assert str(request.url) == "https://api.herascrape.com/posts/CAR123"
+        assert str(request.url) == f"https://api.herascrape.com/posts/{shortcode}"
         assert request.headers["x-api-key"] == "test-key"
         assert "cookie" not in request.headers
     assert bool(parsed.get("soundtrack_lookup_failed")) is lookup_failed
+    has_music = include_soundtrack and provider_has_music and not lookup_failed
     assert bool(parsed.get("music")) is has_music
     if has_music:
         assert parsed["music"].title == "Killshot"
         assert parsed["music"].start_time_ms == 49090
         assert parsed["music"].clip_duration_ms == 90000
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "shortcode", "video_url"),
+    [
+        ("reel-page.html", "VID123", "video.mp4"),
+        ("carousel-page.html", "CAR123", "two.mp4"),
+    ],
+)
+@pytest.mark.parametrize("with_playback_url", [True, False])
+@pytest.mark.asyncio
+async def test_video_posts_skip_soundtrack_lookups(
+    monkeypatch, fixture_name, shortcode, video_url, with_playback_url,
+):
+    monkeypatch.setenv("INSTAGRAM_SESSION_ID", "test-session")
+    monkeypatch.setenv("HERASCRAPE_API_KEY", "test-key")
+    monkeypatch.setattr(soundtrack.httpx, "AsyncClient", lambda **_: pytest.fail("unexpected provider lookup"))
+    html = fixture_text(fixture_name, music_metadata={"music_info": {"music_asset_info": {
+        "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
+    }}})
+    if not with_playback_url:
+        html = html.replace(f'"video_versions":[{{"url":"https://cdn.example/{video_url}"}}]', '"media_type":2')
+    session = FakeSession(html)
+    scraper = scraper_for_session(session)
+
+    raw = await scraper.extract_media(shortcode)
+
+    parsed = scraper.parse_response(raw)
+    items = parsed["carousel_children"] or [parsed["primary_media"]]
+    assert items[-1]["media_type"] == "GraphVideo"
+    assert bool(items[-1]["video_url"]) is with_playback_url
+    assert "music" not in parsed
+    assert len(session.gets) == 1
+    assert not session.posts
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")

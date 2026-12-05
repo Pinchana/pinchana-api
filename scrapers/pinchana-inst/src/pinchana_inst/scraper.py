@@ -12,7 +12,6 @@ from .soundtrack import (
     InstagramSoundtrack,
     extract_soundtrack,
     fetch_herascrape_soundtrack,
-    has_licensed_soundtrack,
 )
 
 logger = logging.getLogger(__name__)
@@ -179,13 +178,23 @@ class InstagramGraphScraper:
         return {}
 
     @classmethod
+    def _is_video(cls, raw: dict) -> bool:
+        return bool(
+            raw.get("is_video")
+            or raw.get("media_type") in (2, "2")
+            or raw.get("product_type") == "clips"
+            or raw.get("__typename") in ("GraphVideo", "XDTGraphVideo", "XIGPolarisVideoMedia")
+            or cls._video_url(raw)
+        )
+
+    @classmethod
     def _media_typename(cls, raw: dict, children: list[dict]) -> str:
         typename = raw.get("__typename")
         if typename:
             return str(typename)
-        if children:
+        if children or raw.get("media_type") in (8, "8") or raw.get("product_type") == "carousel_container":
             return "GraphSidecar"
-        if raw.get("is_video") or cls._video_url(raw):
+        if cls._is_video(raw):
             return "GraphVideo"
         return "GraphImage"
 
@@ -194,7 +203,7 @@ class InstagramGraphScraper:
         return {
             "__typename": cls._media_typename(raw, []),
             "display_url": cls._display_url(raw),
-            "is_video": bool(raw.get("is_video") or cls._video_url(raw)),
+            "is_video": cls._is_video(raw),
             "video_url": cls._video_url(raw),
         }
 
@@ -230,7 +239,7 @@ class InstagramGraphScraper:
             "edge_media_to_caption": {"edges": [{"node": {"text": caption}}]} if caption else {"edges": []},
             "owner": {"username": owner.get("username", "")},
             "display_url": cls._display_url(raw),
-            "is_video": bool(raw.get("is_video") or cls._video_url(raw)),
+            "is_video": cls._is_video(raw),
             "video_url": cls._video_url(raw),
         }
 
@@ -240,8 +249,6 @@ class InstagramGraphScraper:
 
         if music := extract_soundtrack(raw):
             media["music"] = music
-        elif has_licensed_soundtrack(raw):
-            media["has_licensed_soundtrack"] = True
 
         return media
 
@@ -552,10 +559,13 @@ class InstagramGraphScraper:
         return None
 
     async def _with_soundtrack(self, session: AsyncSession, shortcode: str, media: dict) -> dict:
-        """Look up audio only when the public post identifies an attached track."""
-        if not media.get("has_licensed_soundtrack") or (
-            media.get("is_video") and not media.get("edge_sidecar_to_children")
-        ):
+        """Look up missing soundtracks for photos and all-photo carousels."""
+        edges = media.get("edge_sidecar_to_children", {}).get("edges", [])
+        is_carousel = media["__typename"] in ("GraphSidecar", "XDTGraphSidecar", "XIGPolarisCarouselMedia")
+        if media["is_video"] or any(edge["node"]["is_video"] for edge in edges) or (is_carousel and not edges):
+            media.pop("music", None)
+            return media
+        if media.get("music"):
             return media
 
         session_id = os.getenv("INSTAGRAM_SESSION_ID", "").strip()

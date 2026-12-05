@@ -9,7 +9,7 @@ This FastAPI module extracts public Instagram posts and Reels through Instagram'
 3. If the initial document has no media, discover the current persisted operation from `expectedPreloaders`; scan referenced Relay bundles only when that metadata is absent.
 4. Classify Instagram's HTTP-200 internal 404 and explicit route restrictions before treating an empty anonymous surface as ambiguous.
 5. Rotate the Gluetun connection and retry within the bounded policy only after request-level `401`, `403`, `429`, or timeout evidence.
-6. For public photo posts and carousels with a soundtrack identified by Instagram, look up missing audio through herascrape when configured, or through Instagram's web media-info endpoint. A configured Instagram session is tried before herascrape. Posts whose public data omits music information are returned without soundtrack enrichment. When the start and duration are available, FFmpeg extracts the excerpt to an M4A file.
+6. When soundtrack lookup is enabled, reuse available audio for public photo posts and all-photo carousels. Look up missing audio through herascrape when configured, or through Instagram's web media-info endpoint. A configured Instagram session is tried before herascrape. Skip standalone videos, Reels, and carousels containing a video. When the start and duration are available, FFmpeg extracts the excerpt to an M4A file.
 7. Download media and store it under `/app/cache/instagram/{shortcode}` in containers.
 
 Deleted posts return `not_found`; explicit route gates return `restricted_media`; anonymous misses without decisive evidence return `anonymous_unavailable`. The latter deliberately does not guess whether a post is private, login-only, expired, or otherwise unavailable.
@@ -31,7 +31,7 @@ When a soundtrack is available, the gateway returns an audio asset with role `so
 | `CACHE_MAX_SIZE_GB` | `10.0` | Maximum cache size before oldest-post eviction |
 | `GLUETUN_CONTROL_URL` | `http://localhost:8000` | Private Gluetun control endpoint |
 | `INSTAGRAM_SESSION_ID` | Unset | Optional server-side Instagram `sessionid` cookie for the soundtrack lookup after the post is confirmed public |
-| `HERASCRAPE_API_KEY` | Unset | Optional herascrape key for soundtrack retrieval on public photo posts and carousels. An uncached lookup can use one billable request when Instagram identifies a licensed track and leaves out its audio URL |
+| `HERASCRAPE_API_KEY` | Unset | Optional herascrape key for soundtrack retrieval on public photo posts and all-photo carousels. An uncached lookup can use one billable request when Instagram leaves out the audio URL, including posts without music |
 
 ## Development and validation
 

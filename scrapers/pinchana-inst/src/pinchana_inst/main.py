@@ -35,7 +35,7 @@ storage = MediaStorage(
     base_path=os.getenv("CACHE_PATH", "./cache"),
     max_size_gb=float(os.getenv("CACHE_MAX_SIZE_GB", "10.0")),
 )
-INSTAGRAM_CACHE_VERSION = 3
+INSTAGRAM_CACHE_VERSION = 4
 SOUNDTRACK_RETRY_SECONDS = 60
 _AGE_RESTRICTION_RE = re.compile(r"(?:^|[\s,(])age=\d+(?:[\s,).]|$)")
 
