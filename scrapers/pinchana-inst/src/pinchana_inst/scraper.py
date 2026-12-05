@@ -1,10 +1,19 @@
 import json
 import logging
+import os
 import re
 import urllib.parse
 from html import unescape
 
-from curl_cffi.requests import AsyncSession
+import httpx
+from curl_cffi.requests import AsyncSession, RequestsError
+
+from .soundtrack import (
+    InstagramSoundtrack,
+    extract_soundtrack,
+    fetch_herascrape_soundtrack,
+    has_licensed_soundtrack,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +45,7 @@ class MediaNotFoundError(ScraperError):
 
 class InstagramGraphScraper:
     POLARIS_FRIENDLY_NAME = "PolarisLoggedOutDesktopWWWPostRootContentQuery"
+    WEB_APP_ID = "936619743392459"
     SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     MAX_RELAY_BUNDLES = 40
     MAX_RELAY_BUNDLE_BYTES = 8_000_000
@@ -228,6 +238,11 @@ class InstagramGraphScraper:
             media["__typename"] = "GraphSidecar"
             media["edge_sidecar_to_children"] = {"edges": [{"node": child} for child in children]}
 
+        if music := extract_soundtrack(raw):
+            media["music"] = music
+        elif has_licensed_soundtrack(raw):
+            media["has_licensed_soundtrack"] = True
+
         return media
 
     @classmethod
@@ -279,6 +294,13 @@ class InstagramGraphScraper:
             if isinstance(obj.get("shortcode_media"), dict):
                 normalized = cls._normalize_media_candidate(
                     obj["shortcode_media"], expected_shortcode
+                )
+                if normalized is not None:
+                    return normalized
+            web_info = obj.get("xdt_api__v1__media__shortcode__web_info")
+            if isinstance(web_info, dict):
+                normalized = cls._normalize_media_candidate(
+                    cls._first_dict(web_info.get("items")), expected_shortcode
                 )
                 if normalized is not None:
                     return normalized
@@ -529,7 +551,61 @@ class InstagramGraphScraper:
         logger.warning("Current Relay query returned no public media for %s: %s", shortcode, raw_preview)
         return None
 
-    async def extract_media(self, shortcode: str) -> dict:
+    async def _with_soundtrack(self, session: AsyncSession, shortcode: str, media: dict) -> dict:
+        """Look up audio only when the public post identifies an attached track."""
+        if not media.get("has_licensed_soundtrack") or (
+            media.get("is_video") and not media.get("edge_sidecar_to_children")
+        ):
+            return media
+
+        session_id = os.getenv("INSTAGRAM_SESSION_ID", "").strip()
+        herascrape_key = os.getenv("HERASCRAPE_API_KEY", "").strip()
+        if session_id or not herascrape_key:
+            try:
+                if music := await self._fetch_instagram_soundtrack(session, shortcode, session_id):
+                    media["music"] = music
+                    return media
+            except (RequestsError, ScraperError):
+                logger.debug("Instagram soundtrack lookup unavailable for %s", shortcode)
+                if session_id and not herascrape_key:
+                    media["soundtrack_lookup_failed"] = True
+
+        if herascrape_key:
+            try:
+                if music := await fetch_herascrape_soundtrack(shortcode, herascrape_key):
+                    media["music"] = music
+            except (httpx.HTTPError, ValueError):
+                logger.warning("herascrape soundtrack lookup failed for %s", shortcode)
+                media["soundtrack_lookup_failed"] = True
+        return media
+
+    async def _fetch_instagram_soundtrack(
+        self, session: AsyncSession, shortcode: str, session_id: str,
+    ) -> InstagramSoundtrack | None:
+        media_id = self._shortcode_to_media_id(shortcode)
+        response = await session.get(
+            f"https://www.instagram.com/api/v1/media/{media_id}/info/",
+            headers={
+                **self.base_headers,
+                "Accept": "application/json",
+                "Referer": f"https://www.instagram.com/p/{shortcode}/",
+                "X-IG-App-ID": self.WEB_APP_ID,
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            cookies={"sessionid": session_id} if session_id else None,
+            allow_redirects=False,
+            timeout=5,
+        )
+        data = await self._read_json_response(response, "Instagram soundtrack lookup")
+
+        item = self._first_dict(data.get("items"))
+        if item:
+            code = item.get("code") or item.get("shortcode")
+            if code == shortcode or (not code and str(item.get("pk")) == media_id):
+                return extract_soundtrack(item)
+        raise ScraperError("Instagram soundtrack lookup returned no matching post")
+
+    async def extract_media(self, shortcode: str, *, include_soundtrack: bool = True) -> dict:
         """Extract public media from Instagram's current anonymous web client."""
         async with self._session_factory(impersonate="chrome124") as session:
             page_html = await self._fetch_post_page(session, shortcode)
@@ -558,7 +634,7 @@ class InstagramGraphScraper:
                 media = self._find_media_node(document, shortcode)
                 if media is not None:
                     logger.info("Extracted media from the initial HTML for %s", shortcode)
-                    return media
+                    return await self._with_soundtrack(session, shortcode, media) if include_soundtrack else media
 
             operation = self._discover_html_preloader(documents)
             if operation is not None:
@@ -574,7 +650,7 @@ class InstagramGraphScraper:
             if operation is not None:
                 media = await self._execute_relay_operation(session, shortcode, operation, page_html)
                 if media is not None:
-                    return media
+                    return await self._with_soundtrack(session, shortcode, media) if include_soundtrack else media
 
             raise AnonymousMediaUnavailableError(
                 f"Instagram returned no anonymous media or decisive route reason for {shortcode}."
@@ -616,10 +692,14 @@ class InstagramGraphScraper:
                     "video_url": node.get("video_url") if node.get("is_video") else None,
                 })
 
-        return {
+        parsed = {
             "shortcode": raw_data.get("shortcode"),
             "caption": caption,
             "author": author,
             "primary_media": primary_media,
             "carousel_children": carousel_children,
         }
+        for key in ("music", "soundtrack_lookup_failed"):
+            if value := raw_data.get(key):
+                parsed[key] = value
+        return parsed

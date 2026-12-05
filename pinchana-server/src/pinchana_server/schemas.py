@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
+from pinchana_core.models import SoundtrackMetadata
 from pydantic import BaseModel, Field, HttpUrl
 
 Platform = Literal[
@@ -87,7 +88,7 @@ class EmbeddedPostData(BaseModel):
     content: ScrapeContent
     author: ScrapeAuthor
     media: list[MediaAsset]
-    music: MusicMetadata | None = None
+    music: MusicMetadata | SoundtrackMetadata | None = None
     engagement: EngagementMetadata | None = None
     safety: SafetyMetadata | None = None
     link: LinkMetadata | None = None

@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
+from pinchana_core.models import SoundtrackMetadata
 from pinchana_core.video_metadata import duration_seconds
 
 from .media_probe import MediaDimensionProbe
@@ -119,6 +120,11 @@ def _asset(
 
 def _media_descriptors(raw: dict[str, Any]) -> list[dict[str, Any]]:
     descriptors: list[dict[str, Any]] = []
+    music = raw.get("music")
+    audio_url = _text(raw.get("audio_url"))
+    if isinstance(music, dict) and audio_url == _text(music.get("audio_url")):
+        audio_url = None
+
     tracklist = raw.get("tracklist")
     if isinstance(tracklist, list) and tracklist:
         for track in tracklist:
@@ -167,11 +173,11 @@ def _media_descriptors(raw: dict[str, Any]) -> list[dict[str, Any]]:
             )
             if descriptor:
                 descriptors.append(descriptor)
-        elif _text(raw.get("audio_url")):
+        elif audio_url:
             descriptor = _asset(
                 media_type="audio",
                 role="content",
-                url=raw.get("audio_url"),
+                url=audio_url,
                 duration=raw.get("duration"),
                 title=raw.get("title"),
                 artist=raw.get("author"),
@@ -187,7 +193,6 @@ def _media_descriptors(raw: dict[str, Any]) -> list[dict[str, Any]]:
             if descriptor:
                 descriptors.append(descriptor)
 
-        audio_url = _text(raw.get("audio_url"))
         if audio_url and not any(item["url"] == audio_url for item in descriptors):
             descriptor = _asset(
                 media_type="audio",
@@ -201,12 +206,13 @@ def _media_descriptors(raw: dict[str, Any]) -> list[dict[str, Any]]:
                 descriptors.append(descriptor)
 
     cover_url = _text(raw.get("cover_url"))
+    if isinstance(music, dict) and cover_url == _text(music.get("cover_url")):
+        cover_url = None
     if cover_url and not any(item["url"] == cover_url for item in descriptors):
         descriptor = _asset(media_type="image", role="cover", url=cover_url)
         if descriptor:
             descriptors.append(descriptor)
 
-    music = raw.get("music")
     if isinstance(music, dict):
         music_audio = _asset(
             media_type="audio",
@@ -304,6 +310,9 @@ async def _normalize_post_data(
     if identifier is None:
         raise ValueError("Scraper response is missing its identifier")
     album = _text(raw.get("album"))
+    music = MusicMetadata(album=album) if album else None
+    if platform == "instagram" and isinstance(raw.get("music"), dict):
+        music = SoundtrackMetadata.model_validate(raw["music"])
     link = _text(raw.get("link"))
     return ScrapeData(
         id=identifier,
@@ -320,7 +329,7 @@ async def _normalize_post_data(
         ),
         author=_author(raw, platform),
         media=media,
-        music=MusicMetadata(album=album) if album else None,
+        music=music,
         engagement=_engagement(raw),
         safety=_safety(raw),
         link=LinkMetadata(url=link) if link else None,

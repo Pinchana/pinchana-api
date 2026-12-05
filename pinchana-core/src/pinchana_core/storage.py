@@ -46,7 +46,7 @@ class MediaStorage:
         self._download_limit = asyncio.Semaphore(
             max(1, int(os.getenv("MEDIA_DOWNLOAD_CONCURRENCY", "4")))
         )
-        self._inflight: dict[tuple[Path, str], asyncio.Task] = {}
+        self._inflight: dict[tuple[Path, str], tuple[asyncio.Task, str | None]] = {}
         self._inflight_lock = asyncio.Lock()
 
     @property
@@ -71,32 +71,39 @@ class MediaStorage:
 
     async def close(self) -> None:
         # A cancelled caller can leave a shielded singleflight download running.
-        pending = [task for task in self._inflight.values() if not task.done()]
+        pending = [task for task, _ in self._inflight.values() if not task.done()]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         if self._http_client is not None:
             await self._http_client.aclose()
             self._http_client = None
 
-    async def singleflight(self, key: str, operation: Callable[[], Awaitable[T]]) -> T:
-        """Run at most one operation for a cache key and share its result."""
+    async def singleflight(
+        self, key: str, operation: Callable[[], Awaitable[T]], *, variant: str | None = None,
+    ) -> T:
+        """Serialize writers for a cache key and share results among matching variants."""
         cache_key = (self.base_path.resolve(), key)
-        async with self._inflight_lock:
-            task = self._inflight.get(cache_key)
-            if task is None:
-                task = asyncio.create_task(operation())
-                self._inflight[cache_key] = task
-                task.add_done_callback(
-                    lambda completed: asyncio.create_task(
-                        self._remove_inflight(cache_key, completed)
+        while True:
+            async with self._inflight_lock:
+                entry = self._inflight.get(cache_key)
+                if entry is None or entry[0].done():
+                    task = asyncio.create_task(operation())
+                    entry = (task, variant)
+                    self._inflight[cache_key] = entry
+                    task.add_done_callback(
+                        lambda completed: asyncio.create_task(
+                            self._remove_inflight(cache_key, completed)
+                        )
                     )
-                )
-
-        return await asyncio.shield(task)
+                task, active_variant = entry
+            if active_variant == variant:
+                return await asyncio.shield(task)
+            await asyncio.wait((task,))
 
     async def _remove_inflight(self, key: tuple[Path, str], task: asyncio.Task) -> None:
         async with self._inflight_lock:
-            if self._inflight.get(key) is task:
+            entry = self._inflight.get(key)
+            if entry is not None and entry[0] is task:
                 self._inflight.pop(key, None)
 
     def _post_dir(self, shortcode: str) -> Path:

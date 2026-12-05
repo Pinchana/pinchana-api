@@ -395,6 +395,47 @@ class V1EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(legacy.status_code, 200)
         self.assertEqual(legacy.json(), raw)
 
+    async def test_v1_instagram_soundtrack_keeps_image_and_track_metadata(self):
+        audio_url = "/media/instagram/POST123/soundtrack.m4a"
+        cover_url = "/media/instagram/POST123/cover.jpg"
+        raw = _legacy_payload(
+            audio_url=audio_url,
+            cover_url=cover_url,
+            music={
+                "audio_url": audio_url,
+                "cover_url": cover_url,
+                "title": "Track",
+                "artist": "Performer",
+                "audio_asset_id": "1234567890123456789",
+                "duration_ms": 180_000,
+                "start_time_ms": 2500,
+                "clip_duration_ms": 1500,
+                "duration_seconds": 2,
+            },
+        )
+        with patch(
+            "pinchana_server.main._process_scrape_payload",
+            AsyncMock(return_value=("instagram", raw)),
+        ):
+            response = await self._web_request(
+                payload={"url": "https://www.instagram.com/p/POST123/"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["author"]["name"], "creator")
+        self.assertEqual(
+            [(asset["type"], asset["role"]) for asset in data["media"]],
+            [("image", "content"), ("audio", "soundtrack"), ("image", "cover")],
+        )
+        self.assertEqual(data["media"][1]["url"], "/web" + audio_url)
+        self.assertEqual(data["media"][1]["title"], "Track")
+        self.assertEqual(data["media"][1]["artist"], "Performer")
+        self.assertEqual(data["media"][1]["duration_seconds"], 2)
+        self.assertEqual(data["music"]["audio_asset_id"], "1234567890123456789")
+        self.assertEqual(data["music"]["start_time_ms"], 2500)
+        self.assertEqual(data["music"]["clip_duration_ms"], 1500)
+
     async def test_v1_web_uses_session_auth_and_web_media_namespace(self):
         raw = _legacy_payload()
         with patch(

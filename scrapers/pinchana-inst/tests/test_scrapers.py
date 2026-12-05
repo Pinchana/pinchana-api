@@ -1,14 +1,19 @@
 import json
 import os
 import re
+import shutil
+import subprocess
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from pinchana_inst import main
+from pinchana_inst import soundtrack
 from pinchana_inst.scraper import (
     AnonymousMediaUnavailableError,
     InstagramGraphScraper,
@@ -20,8 +25,15 @@ from pinchana_inst.scraper import (
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "instagram"
 
 
-def fixture_text(name: str) -> str:
-    return (FIXTURE_ROOT / name).read_text()
+def fixture_text(name: str, *, music_metadata: dict | None = None) -> str:
+    html = (FIXTURE_ROOT / name).read_text()
+    if music_metadata is not None:
+        html = html.replace(
+            '"if_not_gated_logged_out":{',
+            '"if_not_gated_logged_out":{"music_metadata":' + json.dumps(music_metadata) + ',',
+            1,
+        )
+    return html
 
 
 class FakeResponse:
@@ -37,11 +49,15 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, page_html: str, *, page_status=200, graphql_payload=None, bundles=None):
+    def __init__(
+        self, page_html: str, *, page_status=200, graphql_payload=None, bundles=None,
+        media_info=None,
+    ):
         self.page_html = page_html
         self.page_status = page_status
         self.graphql_payload = graphql_payload or {"data": {"xig_polaris_media": None}}
         self.bundles = bundles or {}
+        self.media_info = media_info or FakeResponse(status_code=401)
         self.cookies = {}
         self.gets = []
         self.posts = []
@@ -54,6 +70,8 @@ class FakeSession:
 
     async def get(self, url, **kwargs):
         self.gets.append((url, kwargs))
+        if url.startswith("https://www.instagram.com/api/v1/media/"):
+            return self.media_info
         if url in self.bundles:
             return FakeResponse(text=self.bundles[url])
         return FakeResponse(status_code=self.page_status, text=self.page_html)
@@ -157,6 +175,26 @@ def test_cache_requires_current_version_and_nonempty_media(tmp_path, monkeypatch
 
     stale = {**metadata, "_cache_version": main.INSTAGRAM_CACHE_VERSION - 1}
     assert main._cached_media_ready(stale) is False
+
+
+def test_cache_rechecks_missing_soundtrack_when_herascrape_is_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(main.storage, "_base_path", tmp_path)
+    monkeypatch.delenv("INSTAGRAM_SESSION_ID", raising=False)
+    monkeypatch.setenv("HERASCRAPE_API_KEY", "test-key")
+    thumbnail = main.storage.thumbnail_path("IMG123")
+    thumbnail.parent.mkdir()
+    thumbnail.write_bytes(b"image")
+    metadata = {
+        "_cache_version": main.INSTAGRAM_CACHE_VERSION,
+        "thumbnail_url": "/media/instagram/IMG123/thumbnail.jpg",
+    }
+
+    assert not main._cached_media_ready(metadata)
+    assert main._cached_media_ready(metadata, include_soundtrack=False)
+    assert main._cached_media_ready({**metadata, "_soundtrack_herascrape": True})
+    assert not main._cached_media_ready({
+        **metadata, "_soundtrack_herascrape": True, "_soundtrack_skipped": True,
+    })
 
 
 @pytest.mark.asyncio
@@ -521,6 +559,215 @@ async def test_ambiguous_empty_surface_is_not_claimed_as_restricted():
 
     with pytest.raises(AnonymousMediaUnavailableError):
         await scraper.extract_media("UNKNOWN123")
+
+    assert len(session.gets) == 1
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "shortcode"), [("image-page.html", "IMG123"), ("carousel-page.html", "CAR123")]
+)
+@pytest.mark.asyncio
+async def test_media_info_enriches_public_posts(fixture_name, shortcode, monkeypatch):
+    monkeypatch.setenv("INSTAGRAM_SESSION_ID", "test-session")
+    session = FakeSession(
+        fixture_text(fixture_name, music_metadata={"audio_type": "licensed_music"}),
+        media_info=FakeResponse(payload={"items": [{
+            "code": shortcode,
+            "music_metadata": {
+                "music_info": {
+                    "music_asset_info": {
+                        "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
+                        "cover_artwork_uri": "https://scontent.fbcdn.net/cover.jpg",
+                        "title": "Track",
+                        "display_artist": "Artist",
+                        "audio_asset_id": 1234567890123456789,
+                        "audio_cluster_id": "234",
+                        "duration_in_ms": 190_000,
+                        "highlight_start_times_in_ms": [0, "12000", None],
+                    },
+                    "music_consumption_info": {
+                        "audio_asset_start_time_in_ms": 2500,
+                        "overlap_duration_in_ms": 1500,
+                    },
+                },
+            },
+        }]}),
+    )
+    scraper = scraper_for_session(session)
+
+    raw = await scraper.extract_media(shortcode)
+    music = scraper.parse_response(raw)["music"]
+
+    assert music.title == "Track"
+    assert music.artist == "Artist"
+    assert music.audio_asset_id == "1234567890123456789"
+    assert music.audio_cluster_id == "234"
+    assert music.duration_ms == 190_000
+    assert music.start_time_ms == 2500
+    assert music.clip_duration_ms == 1500
+    assert music.highlight_start_times_ms == [0, 12000]
+    assert session.gets[0][1].get("cookies") is None
+    lookup_url, kwargs = session.gets[1]
+    assert lookup_url == f"https://www.instagram.com/api/v1/media/{scraper._shortcode_to_media_id(shortcode)}/info/"
+    assert kwargs["cookies"] == {"sessionid": "test-session"}
+    assert kwargs["headers"]["X-IG-App-ID"] == "936619743392459"
+    assert kwargs["allow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_graphql_soundtrack_is_used_when_present(monkeypatch):
+    monkeypatch.setenv("INSTAGRAM_SESSION_ID", "test-session")
+    monkeypatch.setenv("HERASCRAPE_API_KEY", "test-key")
+    session = FakeSession(
+        fixture_text("preloader-only-page.html"),
+        graphql_payload={"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [{
+            "code": "PRE123",
+            "image_versions2": {"candidates": [{"url": "https://cdn.example/post.jpg"}]},
+            "music_metadata": {"music_info": {"music_asset_info": {
+                "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
+            }}},
+        }]}}},
+    )
+    scraper = scraper_for_session(session)
+
+    raw = await scraper.extract_media("PRE123")
+
+    assert scraper.parse_response(raw)["music"].audio_url.endswith("/audio.mp4")
+    assert len(session.gets) == 1
+    assert len(session.posts) == 1
+    assert session.posts[0][1].get("cookies") is None
+
+
+@pytest.mark.parametrize(
+    ("music_metadata", "status_code", "response_shortcode", "include_soundtrack", "called", "has_music", "lookup_failed"),
+    [
+        ({"audio_type": "licensed_music"}, 200, "CAR123", True, True, True, False),
+        ({"music_info": {"music_asset_info": {"id": "123"}}}, 200, "CAR123", True, True, True, False),
+        ({"audio_type": "licensed_music"}, 200, "WRONG123", True, True, False, True),
+        ({"audio_type": "licensed_music"}, 429, "CAR123", True, True, False, True),
+        ({"audio_type": "licensed_music"}, 200, "CAR123", False, False, False, False),
+        (None, 200, "CAR123", True, False, False, False),
+        ({"audio_type": None, "music_canonical_id": "0", "music_info": None},
+         200, "CAR123", True, False, False, False),
+        ({"audio_type": "original_sounds", "original_sound_info": {"audio_asset_id": "123"}},
+         200, "CAR123", True, False, False, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_herascrape_enriches_public_carousels(
+    monkeypatch, music_metadata, status_code, response_shortcode, include_soundtrack,
+    called, has_music, lookup_failed,
+):
+    monkeypatch.delenv("INSTAGRAM_SESSION_ID", raising=False)
+    monkeypatch.setenv("HERASCRAPE_API_KEY", "test-key")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status_code, json={"status": "success", "data": {
+            "code": response_shortcode,
+            "music_metadata": {"music_info": {
+                "music_asset_info": {
+                    "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
+                    "title": "Killshot",
+                },
+                "music_consumption_info": {
+                    "audio_asset_start_time_in_ms": 49090,
+                    "overlap_duration_in_ms": 90000,
+                },
+            }},
+        }})
+
+    monkeypatch.setattr(
+        soundtrack.httpx, "AsyncClient",
+        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)),
+    )
+    html = fixture_text("carousel-page.html", music_metadata=music_metadata)
+    session = FakeSession(html.replace('"video_versions":', '"has_audio":true,"video_versions":', 1))
+    scraper = scraper_for_session(session)
+    parsed = scraper.parse_response(await scraper.extract_media("CAR123", include_soundtrack=include_soundtrack))
+
+    assert len(parsed["carousel_children"]) == 2
+    assert len(session.gets) == 1
+    assert "authorization" not in session.gets[0][1]["headers"]
+    assert len(requests) == int(called)
+    if requests:
+        request = requests[0]
+        assert str(request.url) == "https://api.herascrape.com/posts/CAR123"
+        assert request.headers["x-api-key"] == "test-key"
+        assert "cookie" not in request.headers
+    assert bool(parsed.get("soundtrack_lookup_failed")) is lookup_failed
+    assert bool(parsed.get("music")) is has_music
+    if has_music:
+        assert parsed["music"].title == "Killshot"
+        assert parsed["music"].start_time_ms == 49090
+        assert parsed["music"].clip_duration_ms == 90000
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+@pytest.mark.asyncio
+async def test_scrape_serves_and_caches_trimmed_soundtrack(tmp_path, monkeypatch):
+    source = tmp_path / "source.m4a"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=4", "-c:a", "aac",
+        str(source),
+    ], check=True, timeout=10)
+    session = FakeSession(
+        fixture_text("image-page.html", music_metadata={"audio_type": "licensed_music"}),
+        media_info=FakeResponse(payload={"items": [{
+            "code": "IMG123",
+            "music_metadata": {"music_info": {
+                "music_asset_info": {
+                    "progressive_download_url": "https://scontent.cdninstagram.com/audio.mp4",
+                    "duration_in_ms": 4000,
+                },
+                "music_consumption_info": {
+                    "audio_asset_start_time_in_ms": 1250,
+                    "overlap_duration_in_ms": 1600,
+                },
+            }},
+        }]}),
+    )
+
+    async def download(url, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(source.read_bytes() if url.endswith("/audio.mp4") else b"image")
+        return True
+
+    monkeypatch.setattr(main, "scraper", scraper_for_session(session))
+    monkeypatch.setattr(main.storage, "_base_path", tmp_path)
+    monkeypatch.setattr(main.storage, "download", download)
+    request = {"url": "https://www.instagram.com/p/IMG123/"}
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        visual_request = {**request, "include_soundtrack": False}
+        visual_response = await client.post("/scrape", json=visual_request)
+        assert visual_response.status_code == 200
+        assert visual_response.json()["audio_url"] is None
+        assert len(session.gets) == 1
+        response = await client.post("/scrape", json=request)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["thumbnail_url"] == "/media/instagram/IMG123/thumbnail.jpg"
+        assert result["audio_url"] == "/media/instagram/IMG123/soundtrack.m4a"
+        assert result["music"]["start_time_ms"] == 1250
+        assert result["music"]["clip_duration_ms"] == 1600
+        audio_response = await client.get(result["audio_url"])
+        assert audio_response.status_code == 200
+        assert audio_response.headers["content-type"] == "audio/mp4"
+        assert (await client.post("/scrape", json=visual_request)).json() == visual_response.json()
+        assert (await client.post("/scrape", json=request)).json() == result
+
+    assert len(session.gets) == 3
+    soundtrack = tmp_path / "IMG123" / "soundtrack.m4a"
+    duration = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(soundtrack),
+    ], timeout=5)
+    assert float(duration) == pytest.approx(1.6, abs=0.05)
+    assert not list(soundtrack.parent.glob(".soundtrack-*"))
+    soundtrack.unlink()
+    assert not main._cached_media_ready(main.storage.load_metadata("IMG123"))
 
 
 def test_normalizes_logged_out_image_payload(scraper):

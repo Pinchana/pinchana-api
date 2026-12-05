@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -21,6 +22,7 @@ from .scraper import (
     ScraperError,
 )
 from .socialcrawl import SocialCrawlDisabledError, SocialCrawlError, SocialCrawlResolver
+from .soundtrack import InstagramSoundtrack, download_soundtrack
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -33,8 +35,13 @@ storage = MediaStorage(
     base_path=os.getenv("CACHE_PATH", "./cache"),
     max_size_gb=float(os.getenv("CACHE_MAX_SIZE_GB", "10.0")),
 )
-INSTAGRAM_CACHE_VERSION = 2
+INSTAGRAM_CACHE_VERSION = 3
+SOUNDTRACK_RETRY_SECONDS = 60
 _AGE_RESTRICTION_RE = re.compile(r"(?:^|[\s,(])age=\d+(?:[\s,).]|$)")
+
+
+class InstagramScrapeResponse(ScrapeResponse):
+    music: InstagramSoundtrack | None = None
 
 
 def _media_url_to_path(url: str | None):
@@ -53,14 +60,25 @@ def _media_url_to_path(url: str | None):
     return storage.base_path / shortcode / filename
 
 
-def _cached_media_ready(metadata: dict) -> bool:
+def _cached_media_ready(metadata: dict, *, include_soundtrack: bool = True) -> bool:
     if not isinstance(metadata, dict):
         return False
     if metadata.get("_cache_version") != INSTAGRAM_CACHE_VERSION:
         return False
+    if include_soundtrack:
+        if metadata.get("_soundtrack_skipped") or metadata.get("_soundtrack_retry_after", float("inf")) <= time.time():
+            return False
+        if not metadata.get("music"):
+            if os.getenv("INSTAGRAM_SESSION_ID", "").strip() and not metadata.get("_soundtrack_authenticated"):
+                return False
+            if os.getenv("HERASCRAPE_API_KEY", "").strip() and not metadata.get("_soundtrack_herascrape"):
+                return False
 
     urls: list[str] = []
-    for key in ("thumbnail_url", "video_url"):
+    media_keys = ("thumbnail_url", "video_url")
+    if include_soundtrack:
+        media_keys += ("audio_url", "cover_url")
+    for key in media_keys:
         url = metadata.get(key)
         if url:
             urls.append(url)
@@ -100,7 +118,7 @@ def extract_shortcode(url: str) -> str:
     return match.group(1)
 
 
-async def _download_and_build_response(shortcode: str, raw: dict) -> ScrapeResponse:
+async def _download_and_build_response(shortcode: str, raw: dict) -> InstagramScrapeResponse:
     storage.prepare_post_dir(shortcode)
     primary = raw["primary_media"]
     carousel = raw.get("carousel_children")
@@ -145,10 +163,18 @@ async def _download_and_build_response(shortcode: str, raw: dict) -> ScrapeRespo
                     destination,
                 ))
 
-    results = await asyncio.gather(
-        *(task for task, _, _, _ in tasks),
-        return_exceptions=True,
-    )
+    source_music = raw.get("music")
+    downloads = [task for task, _, _, _ in tasks]
+    if source_music:
+        downloads.append(download_soundtrack(storage, shortcode, source_music))
+    results = await asyncio.gather(*downloads, return_exceptions=True)
+    music = None
+    if source_music:
+        soundtrack = results.pop()
+        if isinstance(soundtrack, InstagramSoundtrack):
+            music = soundtrack
+        elif isinstance(soundtrack, Exception):
+            logger.warning("Instagram soundtrack download failed for %s", shortcode, exc_info=soundtrack)
     failed_required = [
         label
         for (_, required, label, destination), result in zip(tasks, results)
@@ -187,7 +213,7 @@ async def _download_and_build_response(shortcode: str, raw: dict) -> ScrapeRespo
                 if storage.carousel_video_path(shortcode, idx).exists() else None,
             ))
 
-    response = ScrapeResponse(
+    response = InstagramScrapeResponse(
         shortcode=shortcode,
         caption=raw["caption"],
         author=raw["author"],
@@ -196,30 +222,47 @@ async def _download_and_build_response(shortcode: str, raw: dict) -> ScrapeRespo
         if storage.thumbnail_path(shortcode).exists() else "",
         video_url=f"/media/instagram/{shortcode}/video.mp4"
         if storage.video_path(shortcode).exists() else None,
+        audio_url=music.audio_url if music else None,
+        cover_url=music.cover_url if music else None,
+        music=music,
         carousel=carousel_items if carousel else None,
     )
 
     metadata = response.model_dump()
     metadata["_cache_version"] = INSTAGRAM_CACHE_VERSION
+    metadata["_soundtrack_authenticated"] = bool(os.getenv("INSTAGRAM_SESSION_ID", "").strip())
+    metadata["_soundtrack_herascrape"] = bool(os.getenv("HERASCRAPE_API_KEY", "").strip())
+    if raw.get("soundtrack_skipped"):
+        metadata["_soundtrack_skipped"] = True
+    if (source_music and not music) or raw.get("soundtrack_lookup_failed"):
+        metadata["_soundtrack_retry_after"] = time.time() + SOUNDTRACK_RETRY_SECONDS
     storage.save_metadata(shortcode, metadata)
     return response
 
 
-async def _process_scrape_request(request: ScrapeRequest):
+async def _process_scrape_request(request: ScrapeRequest, *, include_soundtrack: bool = True):
     shortcode = extract_shortcode(str(request.url))
 
     if storage.is_cached(shortcode):
         cached = storage.load_metadata(shortcode)
-        if cached and _cached_media_ready(cached):
+        if cached and _cached_media_ready(cached, include_soundtrack=include_soundtrack):
             logger.info("Cache hit for %s", shortcode)
-            return ScrapeResponse(**cached)
+            if not include_soundtrack:
+                cached.update(music=None, audio_url=None, cover_url=None)
+            return InstagramScrapeResponse(**cached)
         logger.info("Cache invalid for %s, missing media; re-scraping", shortcode)
 
     logger.info(f"Scraping Instagram shortcode: {shortcode}")
     for attempt in range(1, 3):
         try:
-            raw_graph_data = await scraper.extract_media(shortcode)
+            if include_soundtrack:
+                raw_graph_data = await scraper.extract_media(shortcode)
+            else:
+                raw_graph_data = await scraper.extract_media(shortcode, include_soundtrack=False)
             raw = scraper.parse_response(raw_graph_data)
+            if not include_soundtrack:
+                raw.pop("music", None)
+                raw["soundtrack_skipped"] = True
             return await _download_and_build_response(shortcode, raw)
         except RateLimitError as e:
             logger.warning("Attempt %d rate-limited for %s: %s", attempt, shortcode, e)
@@ -311,10 +354,14 @@ async def _process_scrape_request(request: ScrapeRequest):
     raise RuntimeError("unreachable")
 
 
-@router.post("/scrape", response_model=ScrapeResponse)
+@router.post("/scrape", response_model=InstagramScrapeResponse)
 async def process_scrape_request(request: ScrapeRequest):
     shortcode = extract_shortcode(str(request.url))
-    return await storage.singleflight(shortcode, lambda: _process_scrape_request(request))
+    return await storage.singleflight(
+        shortcode,
+        lambda: _process_scrape_request(request, include_soundtrack=request.include_soundtrack),
+        variant="soundtrack" if request.include_soundtrack else "media",
+    )
 
 
 @router.get("/media/{platform}/{post_id}/{filename:path}")

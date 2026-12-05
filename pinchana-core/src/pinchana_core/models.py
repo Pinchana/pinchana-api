@@ -8,6 +8,7 @@ class ScrapeRequest(BaseModel):
     """Client payload specifying the target URL."""
     url: HttpUrl = Field(..., description="The complete Instagram Post, Reel, or Carousel URL.")
     cache_scope: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    include_soundtrack: bool = Field(default=True, description="Include Instagram post soundtracks when available.")
 
     @model_validator(mode="after")
     def activate_cache_scope(self):
@@ -40,6 +41,18 @@ class TrackItem(BaseModel):
     title: str
     artist: str
     audio_url: str
+
+
+class SoundtrackMetadata(BaseModel):
+    """Track details and the timing of the excerpt used in a post."""
+    title: str | None = None
+    artist: str | None = None
+    audio_asset_id: str | None = None
+    audio_cluster_id: str | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
+    start_time_ms: int | None = Field(default=None, ge=0)
+    clip_duration_ms: int | None = Field(default=None, gt=0)
+    highlight_start_times_ms: list[int] | None = None
 
 
 class ScrapeResponse(BaseModel):
