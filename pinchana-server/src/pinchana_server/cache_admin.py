@@ -9,13 +9,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import httpx
+from pinchana_inst.stories import parse_story_link
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 SHORTCODE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HOSTS = {
     "tiktok": {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "tt.site", "www.tt.site"},
-    "instagram": {"instagram.com", "www.instagram.com"},
+    "instagram": {"instagram.com", "www.instagram.com", "m.instagram.com"},
     "threads": {"threads.net", "www.threads.net", "threads.com", "www.threads.com"},
     "youtube": {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"},
     "twitter": {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"},
@@ -69,8 +70,11 @@ def _validated_url(url: str, platform: str | None = None) -> tuple[str, str]:
 def _url_shortcode(url: str, platform: str) -> str | None:
     parsed = urlsplit(url)
     path = parsed.path
-    if platform == "instagram" and path.startswith("/share/"):
-        return None  # The share token is not the canonical post shortcode.
+    if platform == "instagram":
+        if story := parse_story_link(url):
+            return story.shortcode
+        if path.startswith(("/share/", "/stories/")):
+            return None
     pattern = {
         "tiktok": r"/(?:@[^/]+/(?:video|photo)|v|share/video)/(\d+)(?:\.html)?/?",
         "instagram": r"/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)/?",

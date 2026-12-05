@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -21,8 +22,9 @@ from .scraper import (
     RestrictedMediaError,
     ScraperError,
 )
-from .socialcrawl import SocialCrawlDisabledError, SocialCrawlError, SocialCrawlResolver
+from .socialcrawl import SocialCrawlDisabledError, SocialCrawlError, SocialCrawlResolver, StoryNotFoundError
 from .soundtrack import InstagramSoundtrack, download_soundtrack
+from .stories import StoryLink, parse_story_link
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -230,6 +232,8 @@ async def _download_and_build_response(shortcode: str, raw: dict) -> InstagramSc
 
     metadata = response.model_dump()
     metadata["_cache_version"] = INSTAGRAM_CACHE_VERSION
+    if raw.get("story_expires_at") is not None:
+        metadata["_story_expires_at"] = raw["story_expires_at"]
     metadata["_soundtrack_authenticated"] = bool(os.getenv("INSTAGRAM_SESSION_ID", "").strip())
     metadata["_soundtrack_herascrape"] = bool(os.getenv("HERASCRAPE_API_KEY", "").strip())
     if raw.get("soundtrack_skipped"):
@@ -238,6 +242,27 @@ async def _download_and_build_response(shortcode: str, raw: dict) -> InstagramSc
         metadata["_soundtrack_retry_after"] = time.time() + SOUNDTRACK_RETRY_SECONDS
     storage.save_metadata(shortcode, metadata)
     return response
+
+
+async def _process_story_request(story: StoryLink) -> InstagramScrapeResponse:
+    shortcode = story.shortcode
+    cached = storage.load_metadata(shortcode)
+    if (
+        cached and cached.get("_story_expires_at", 0) > time.time()
+        and _cached_media_ready(cached, include_soundtrack=False)
+    ):
+        return InstagramScrapeResponse(**cached)
+
+    try:
+        raw = await socialcrawl.resolve_story(story)
+    except StoryNotFoundError as e:
+        raise HTTPException(404, detail={"code": "not_found", "message": "Instagram Story is unavailable"}) from e
+    except SocialCrawlDisabledError as e:
+        raise HTTPException(503, detail="Instagram Stories are temporarily unavailable") from e
+    except SocialCrawlError as e:
+        logger.warning("Instagram Story lookup failed for %s: %s", shortcode, e)
+        raise HTTPException(502, detail="Instagram Story lookup failed") from e
+    return await _download_and_build_response(shortcode, raw)
 
 
 async def _process_scrape_request(request: ScrapeRequest, *, include_soundtrack: bool = True):
@@ -356,7 +381,15 @@ async def _process_scrape_request(request: ScrapeRequest, *, include_soundtrack:
 
 @router.post("/scrape", response_model=InstagramScrapeResponse)
 async def process_scrape_request(request: ScrapeRequest):
-    shortcode = extract_shortcode(str(request.url))
+    url = str(request.url)
+    if story := parse_story_link(url):
+        return await storage.singleflight(story.shortcode, lambda: _process_story_request(story))
+    if urlsplit(url).path.startswith("/stories/"):
+        raise HTTPException(400, detail={
+            "code": "unsupported_url",
+            "message": "An Instagram Story link must include its username and Story ID",
+        })
+    shortcode = extract_shortcode(url)
     return await storage.singleflight(
         shortcode,
         lambda: _process_scrape_request(request, include_soundtrack=request.include_soundtrack),

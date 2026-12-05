@@ -1,10 +1,14 @@
-"""SocialCrawl fallback for explicitly age-restricted Instagram posts."""
+"""SocialCrawl resolver for public Stories and explicitly age-restricted posts."""
 
 import logging
 import os
+import time
+from datetime import datetime
 from urllib.parse import urlsplit
 
 import httpx
+
+from .stories import StoryLink
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +18,11 @@ class SocialCrawlError(Exception):
 
 
 class SocialCrawlDisabledError(SocialCrawlError):
-    """The SocialCrawl fallback is not configured."""
+    """The SocialCrawl key is missing."""
+
+
+class StoryNotFoundError(SocialCrawlError):
+    """The requested Story is unavailable in the public tray."""
 
 
 class SocialCrawlResolver:
@@ -26,6 +34,7 @@ class SocialCrawlResolver:
     """
 
     ENDPOINT = "https://www.socialcrawl.dev/v1/instagram/post"
+    STORIES_ENDPOINT = "https://www.socialcrawl.dev/v1/instagram/stories"
     DEFAULT_TIMEOUT_SECONDS = 20.0
     ALLOWED_MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
 
@@ -69,15 +78,10 @@ class SocialCrawlResolver:
         )
 
     @classmethod
-    def _normalise_media(cls, payload: dict, shortcode: str) -> dict:
-        if payload.get("platform") != "instagram":
-            raise SocialCrawlError("SocialCrawl returned an unexpected platform")
-
-        data = payload.get("data")
-        post = data.get("post") if isinstance(data, dict) else None
-        content = post.get("content") if isinstance(post, dict) else None
-        author = post.get("author") if isinstance(post, dict) else None
-        ext = post.get("ext") if isinstance(post, dict) else None
+    def _normalise_media(cls, post: dict, shortcode: str) -> dict:
+        content = post.get("content")
+        author = post.get("author")
+        ext = post.get("ext")
 
         if not isinstance(content, dict):
             raise SocialCrawlError("SocialCrawl response is missing post content")
@@ -111,7 +115,7 @@ class SocialCrawlResolver:
 
         content_type = ""
         if isinstance(ext, dict):
-            content_type = str(ext.get("content_type") or "").lower()
+            content_type = str(ext.get("content_type") or ext.get("media_type") or "").lower()
         duration = content.get("duration_seconds")
 
         items: list[dict] = []
@@ -151,6 +155,44 @@ class SocialCrawlResolver:
 
     async def resolve(self, post_url: str, shortcode: str) -> dict:
         """Resolve one Instagram post without retrying the paid endpoint."""
+        data = await self._request(self.ENDPOINT, {"url": post_url}, shortcode)
+        post = data.get("post")
+        if not isinstance(post, dict):
+            raise SocialCrawlError("SocialCrawl response is missing post content")
+        return self._normalise_media(post, shortcode)
+
+    async def resolve_story(self, story: StoryLink) -> dict:
+        data = await self._request(self.STORIES_ENDPOINT, {"handle": story.handle}, story.shortcode)
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise SocialCrawlError("SocialCrawl response is missing Story items")
+        for item in items:
+            post = item.get("post") if isinstance(item, dict) else None
+            if not isinstance(post, dict) or str(post.get("id")) != story.media_id:
+                continue
+            expires_at = self._story_expiry(post)
+            if expires_at is not None and expires_at <= time.time():
+                break
+            raw = self._normalise_media(post, story.shortcode)
+            raw["story_expires_at"] = expires_at
+            return raw
+        raise StoryNotFoundError("Instagram Story is unavailable")
+
+    @staticmethod
+    def _story_expiry(post: dict) -> float | None:
+        ext = post.get("ext")
+        expires_at = ext.get("story_expires_at") if isinstance(ext, dict) else None
+        for timestamp, offset in ((expires_at, 0), (post.get("published_at"), 86400)):
+            if isinstance(timestamp, str):
+                try:
+                    parsed = datetime.fromisoformat(timestamp)
+                except ValueError:
+                    continue
+                if parsed.tzinfo is not None:
+                    return parsed.timestamp() + offset
+        return None
+
+    async def _request(self, endpoint: str, params: dict[str, str], shortcode: str) -> dict:
         api_key = self._api_key()
         if not api_key:
             raise SocialCrawlDisabledError("SOCIALCRAWL_API_KEY is not configured")
@@ -159,8 +201,8 @@ class SocialCrawlResolver:
         try:
             async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
                 response = await client.get(
-                    self.ENDPOINT,
-                    params={"url": post_url},
+                    endpoint,
+                    params=params,
                     headers={"x-api-key": api_key, "Accept": "application/json"},
                 )
         except httpx.TimeoutException as exc:
@@ -168,6 +210,8 @@ class SocialCrawlResolver:
         except httpx.HTTPError as exc:
             raise SocialCrawlError("SocialCrawl request failed") from exc
 
+        if endpoint == self.STORIES_ENDPOINT and response.status_code == 404:
+            raise StoryNotFoundError("Instagram Story is unavailable")
         if not 200 <= response.status_code < 300:
             raise SocialCrawlError(f"SocialCrawl returned HTTP {response.status_code}")
 
@@ -180,9 +224,14 @@ class SocialCrawlResolver:
             raise SocialCrawlError("SocialCrawl returned an invalid response object")
         if payload.get("success") is not True:
             raise SocialCrawlError("SocialCrawl reported an unsuccessful lookup")
+        if payload.get("platform") != "instagram":
+            raise SocialCrawlError("SocialCrawl returned an unexpected platform")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise SocialCrawlError("SocialCrawl response is missing data")
 
         logger.info(
-            "SocialCrawl resolved restricted Instagram post %s: request_id=%s credits_used=%s "
+            "SocialCrawl resolved Instagram media %s: request_id=%s credits_used=%s "
             "credits_remaining=%s cached=%s",
             shortcode,
             payload.get("request_id"),
@@ -190,4 +239,4 @@ class SocialCrawlResolver:
             payload.get("credits_remaining"),
             payload.get("cached"),
         )
-        return self._normalise_media(payload, shortcode)
+        return data

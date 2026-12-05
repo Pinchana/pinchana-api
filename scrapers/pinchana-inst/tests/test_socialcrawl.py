@@ -1,9 +1,12 @@
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from pinchana_inst import main
+from pinchana_core.models import ScrapeRequest
+from pinchana_core.storage import MediaStorage
 from pinchana_inst.scraper import RestrictedMediaError
 from pinchana_inst.socialcrawl import (
     SocialCrawlDisabledError,
@@ -34,6 +37,51 @@ def socialcrawl_payload(media_urls, *, thumbnail_url=None, duration_seconds=None
         "cached": False,
         "request_id": "req-test",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, filename", [("image", "thumbnail.jpg"), ("video", "video.mp4")])
+async def test_story_route_downloads_matching_media_and_honors_expiration(monkeypatch, tmp_path, kind, filename):
+    story_id = "3998435105545705197"
+    media_url = f"https://scontent-a.cdninstagram.com/story-{kind}?sig=1"
+    payload = socialcrawl_payload(media_url)
+    post = payload["data"]["post"]
+    post.update(id=story_id, ext={"media_type": kind, "story_expires_at": "2026-12-06T11:01:31Z"})
+    payload["data"] = {"items": [{"post": {"id": "3998435105545705198"}}, {"post": post}]}
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        assert request.url.path == "/v1/instagram/stories"
+        assert dict(request.url.params) == {"handle": "public.user"}
+        return httpx.Response(200, json=payload)
+
+    async def download(url, destination):
+        assert url == media_url
+        destination.write_bytes(b"story media")
+        return True
+
+    clock = SimpleNamespace(time=lambda: 1796554800)  # 2026-12-06 08:20 UTC
+    monkeypatch.setattr(main, "time", clock)
+    monkeypatch.setattr("pinchana_inst.socialcrawl.time", clock)
+    monkeypatch.setenv("SOCIALCRAWL_API_KEY", "test-key")
+    monkeypatch.setattr(main, "socialcrawl", SocialCrawlResolver(transport=httpx.MockTransport(handler)))
+    storage = MediaStorage(base_path=str(tmp_path), max_size_gb=1)
+    monkeypatch.setattr(storage, "download", download)
+    monkeypatch.setattr(main, "storage", storage)
+    request = ScrapeRequest(url=f"https://www.instagram.com/stories/Public.User/{story_id}/?igsh=abc")
+
+    result = await main.process_scrape_request(request)
+    assert result.shortcode == f"ig-story-public-user-{story_id}"
+    assert (result.video_url or result.thumbnail_url) == f"/media/instagram/{result.shortcode}/{filename}"
+    assert result.music is None
+    assert await main.process_scrape_request(request) == result
+    assert len(calls) == 1
+
+    clock.time = lambda: 1796600000
+    with pytest.raises(main.HTTPException) as unavailable:
+        await main.process_scrape_request(request)
+    assert unavailable.value.status_code == 404
 
 
 @pytest.mark.asyncio
