@@ -1,5 +1,5 @@
 -r api/requirements.txt
 -r worker/requirements.txt
-fakeredis==2.40.0
-httpx==0.28.1
+fakeredis==2.41.0
+httpx==0.29.0
 pytest==9.2.0

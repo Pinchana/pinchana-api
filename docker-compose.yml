@@ -108,7 +108,7 @@ services:
 
   dlp-redis:
     profiles: ["dlp"]
-    image: redis:7.4.5-alpine
+    image: redis:7.4.12-alpine
     command: ["redis-server", "--requirepass", "${DLP_REDIS_PASSWORD:-dlp-disabled-change-me}", "--appendonly", "no", "--save", ""]
     environment:
       - REDISCLI_AUTH=${DLP_REDIS_PASSWORD:-dlp-disabled-change-me}

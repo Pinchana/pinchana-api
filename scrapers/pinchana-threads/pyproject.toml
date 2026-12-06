@@ -9,25 +9,25 @@ dependencies = [
     # 0.6.5 is the last wrapper with upstream support for keyless Chromium.
     "cloakbrowser==0.6.5",
     "curl-cffi>=0.17.0",
-    "fastapi>=0.162.2",
-    "httpx>=0.28.1",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
     # CloakBrowser 0.6.5 imports internals removed in Playwright 1.65.
     "playwright<1.65",
-    "pydantic>=2.14.3",
+    "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "tenacity>=9.2.1",
-    "uvicorn>=0.54.0",
+    "uvicorn>=0.55.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
-    "pytest-asyncio>=1.4.1.post1",
+    "pytest-asyncio>=1.5.0",
 ]
 
 [tool.uv.sources]
 pinchana-core = { path = "../../pinchana-core" }
 
 [build-system]
-requires = ["uv_build>=0.13.7,<0.14.0"]
+requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"

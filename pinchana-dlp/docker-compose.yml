@@ -1,6 +1,6 @@
 services:
   redis:
-    image: redis:7.4.5-alpine
+    image: redis:7.4.12-alpine
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}", "--appendonly", "no", "--save", ""]
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
