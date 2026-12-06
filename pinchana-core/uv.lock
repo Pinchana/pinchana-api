@@ -804,7 +804,7 @@ wheels = [
 
 [[package]]
 name = "pinchana-core"
-version = "26.12.5"
+version = "26.12.6"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
