@@ -13,6 +13,7 @@ from pinchana_core.models import MediaItem, ScrapeRequest, ScrapeResponse
 from pinchana_core.plugins import ScraperPlugin, registry
 from pinchana_core.storage import MediaStorage
 from pinchana_core.vpn import GluetunController, VpnRotationError
+from pydantic import HttpUrl
 
 from .age_gate import AgeGateAwareInstagramGraphScraper
 from .scraper import (
@@ -22,6 +23,7 @@ from .scraper import (
     RestrictedMediaError,
     ScraperError,
 )
+from .share_links import resolve_share_link
 from .socialcrawl import SocialCrawlDisabledError, SocialCrawlError, SocialCrawlResolver, StoryNotFoundError
 from .soundtrack import InstagramSoundtrack, download_soundtrack
 from .stories import StoryLink, parse_story_link
@@ -382,9 +384,14 @@ async def _process_scrape_request(request: ScrapeRequest, *, include_soundtrack:
 @router.post("/scrape", response_model=InstagramScrapeResponse)
 async def process_scrape_request(request: ScrapeRequest):
     url = str(request.url)
+    path = urlsplit(url).path
+    # Older /share/v/ URLs carry the shortcode directly.
+    if path.startswith("/share/") and not path.startswith("/share/v/"):
+        url = await resolve_share_link(url)
+        request = request.model_copy(update={"url": HttpUrl(url)})
     if story := parse_story_link(url):
         return await storage.singleflight(story.shortcode, lambda: _process_story_request(story))
-    if urlsplit(url).path.startswith("/stories/"):
+    if path.startswith("/stories/"):
         raise HTTPException(400, detail={
             "code": "unsupported_url",
             "message": "An Instagram Story link must include its username and Story ID",
