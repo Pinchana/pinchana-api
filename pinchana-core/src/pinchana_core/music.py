@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -25,6 +26,7 @@ from PIL import Image
 from pinchana_core.ytdlp import ManagedYoutubeDL
 
 from .vpn import GluetunController, VpnRotationError
+from .youtube_cookies import runtime_cookiefile
 
 logger = logging.getLogger(__name__)
 
@@ -254,8 +256,14 @@ class MusicDownloader:
 
     @staticmethod
     def _run_ytdlp(target: str, opts: dict) -> dict | None:
-        with ManagedYoutubeDL(opts) as ydl:
-            return ydl.sanitize_info(ydl.extract_info(target, download=True))
+        # Keep the copy alive in the worker even if the awaiting task is cancelled.
+        source = opts.get("cookiefile")
+        cookie_context = runtime_cookiefile(Path(source)) if source else nullcontext()
+        with cookie_context as cookies:
+            if cookies:
+                opts = {**opts, "cookiefile": str(cookies)}
+            with ManagedYoutubeDL(opts) as ydl:
+                return ydl.sanitize_info(ydl.extract_info(target, download=True))
 
     # ------------------------------------------------------------------
     # ffmpeg MP3 conversion with metadata + cover

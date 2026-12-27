@@ -35,4 +35,11 @@ class ManagedYoutubeDL(YoutubeDL):
                         logger.warning("Could not close a yt-dlp HTTP response", exc_info=True)
         finally:
             self._open_responses.clear()
-            super().close()
+            try:
+                super().close()
+            finally:
+                # yt-dlp saves cookies before closing its cached request director.
+                # If saving fails, release the pools without creating a new director.
+                director = self.__dict__.pop("_request_director", None)
+                if director is not None:
+                    director.close()

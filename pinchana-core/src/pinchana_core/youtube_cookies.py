@@ -34,9 +34,10 @@ def resolve_cookie_source() -> Path | None:
 
 
 @contextmanager
-def runtime_cookiefile():
+def runtime_cookiefile(source: Path | None = None):
     """Give each downloader a writable copy of the shared Netscape file."""
-    source = resolve_cookie_source()
+    if source is None:
+        source = resolve_cookie_source()
     if source is None:
         yield None
         return
