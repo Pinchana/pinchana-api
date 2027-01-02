@@ -251,46 +251,49 @@ def output_size() -> int:
     return sum(path.stat().st_size for path in OUTPUT_DIR.iterdir() if path.is_file())
 
 
-def audio_candidates(dub_language: str, audio_codec: str | None = None) -> list[str]:
-    if dub_language != "original" and dub_language not in YOUTUBE_DUB_LANGUAGES:
-        raise ValueError("unsupported YouTube dub language")
+def audio_language_filters(dub_language: str) -> list[str]:
     filters: list[str] = []
     if dub_language != "original":
-        filters.append(f"[language^={dub_language}]")
-    codec_filter = f"[acodec^={audio_codec}]" if audio_codec else ""
-    candidates: list[str] = []
-    if filters:
-        if codec_filter:
-            candidates.append(f"bestaudio{''.join(filters)}{codec_filter}")
-        candidates.append(f"bestaudio{''.join(filters)}")
-    if codec_filter:
-        candidates.append(f"bestaudio{codec_filter}")
-    candidates.append("bestaudio")
-    return candidates
+        if dub_language not in YOUTUBE_DUB_LANGUAGES:
+            raise ValueError("unsupported YouTube dub language")
+        filters.append(f"[language^={dub_language}][language!$=-desc]")
+
+    # The pinned YouTube extractor gives the original track 10 and the
+    # viewer's default 5. A cookie-selected default can be a dub.
+    return [
+        *filters,
+        "[language_preference=10]",
+        r"[format_note~='(?i)\boriginal\b']",
+        # Some manifests only label the dubs. Keep unlabelled single-track
+        # videos working, even when format_note is missing.
+        r"[format_note!~=?'(?i)\b(?:dubbed|descriptive)\b']",
+        "",
+    ]
 
 
-def format_selector(quality: str, codec: str, dub_language: str = "original") -> str:
+def format_selector(quality: str, codec: str, dub_language: str = "original", *, extract_audio: bool = False) -> str:
     if quality not in QUALITY_HEIGHTS:
         raise ValueError("unsupported quality")
     if codec not in CODEC_FILTERS:
         raise ValueError("unsupported codec")
-    preferred = CODEC_FILTERS[codec]
-    preferred_audio_codec = preferred[1] if preferred else None
-    audios = audio_candidates(dub_language, preferred_audio_codec)
-    if quality == "audio":
-        return "/".join([*audios, "best"])
+    languages = audio_language_filters(dub_language)
     height = QUALITY_HEIGHTS[quality]
     height_filter = f"[height<={height}]" if height else ""
     video = f"bestvideo{height_filter}"
-    combined = f"best{height_filter}"
-    if preferred is None:
-        return "/".join([*(f"{video}+{audio}" for audio in audios), combined])
-    video_codec, _audio_codec = preferred
-    preferred_video = f"{video}[vcodec^={video_codec}]"
-    return "/".join([
-        *(f"{candidate_video}+{audio}" for candidate_video in (preferred_video, video) for audio in audios),
-        combined,
-    ])
+    audio = "bestaudio"
+    preferred = CODEC_FILTERS[codec]
+    if preferred:
+        video_codec, audio_codec = preferred
+        video = f"({video}[vcodec^={video_codec}]/{video})"
+        audio = f"({audio}[acodec^={audio_codec}]/{audio})"
+
+    # Apply each language filter to the entire codec choice. Otherwise a
+    # higher-bitrate or codec-compatible dub can win over the original.
+    if quality == "audio" and not extract_audio:
+        # Source audio must stay audio-only when no extraction step will run.
+        return "/".join(f"{source}{lang}" for source in (audio, "best") for lang in languages)
+    separate = audio if quality == "audio" else f"{video}+{audio}"
+    return "/".join(f"{separate}{lang}/best{height_filter}{lang}" for lang in languages)
 
 
 def output_container(codec: str, container: str, quality: str) -> str | None:
@@ -319,6 +322,7 @@ def build_command(payload: dict[str, object], cookies_path: Path | None) -> list
         raise ValueError("unsupported audio format")
     if audio_bitrate not in AUDIO_BITRATES:
         raise ValueError("unsupported audio bitrate")
+    extract_audio = quality == "audio" and audio_format != "best"
     command = [
         sys.executable,
         "-m",
@@ -334,7 +338,7 @@ def build_command(payload: dict[str, object], cookies_path: Path | None) -> list
         "--js-runtimes",
         "deno:/usr/local/bin/deno",
         "--format",
-        format_selector(quality, codec, dub_language),
+        format_selector(quality, codec, dub_language, extract_audio=extract_audio),
         "--output",
         str(OUTPUT_DIR / "media.%(ext)s"),
         "--print-to-file",
@@ -346,7 +350,7 @@ def build_command(payload: dict[str, object], cookies_path: Path | None) -> list
         command.extend(["--merge-output-format", selected_container, "--remux-video", selected_container])
     if payload.get("preferBetterAudio") is True:
         command.extend(["--format-sort", "abr,asr,channels"])
-    if quality == "audio" and audio_format != "best":
+    if extract_audio:
         command.extend(["--extract-audio", "--audio-format", AUDIO_FORMAT_ARGUMENTS[audio_format]])
         if audio_format in {"mp3", "ogg", "opus"}:
             command.extend(["--audio-quality", f"{audio_bitrate}K"])

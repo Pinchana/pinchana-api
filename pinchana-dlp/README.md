@@ -13,7 +13,11 @@ The trusted gateway authenticates with `x-dlp-service-token` and supplies an opa
 
 Anonymous submissions omit `cookiesEnc`; the worker runs yt-dlp without `--cookies`. DLP accepts YouTube hosts only. Quality, video codec, container, audio format/bitrate, better-audio preference, dubbed language, subtitle language, and filename style are validated fixed options; callers cannot provide a yt-dlp format string or output template. Codec and dubbed-track selection fall back safely, selected subtitles prefer creator captions with automatic captions as fallback, explicit video containers are remuxed without transcoding, and audio conversion is handled by the pinned worker FFmpeg. Completed files use one of the advertised branded filename styles and always retain `[pinchana.cc]`.
 
-Gateway routes:
+### Audio language
+
+`dubLanguage` defaults to `original`. The worker prioritizes an explicitly requested language, then the original track identified by YouTube. A signed-in viewer's default track can be a regional dub. Codec and bitrate preferences apply within the chosen language. If YouTube does not identify the original, the worker prefers tracks without a dubbing or audio description label before falling back to any available track.
+
+### Gateway routes
 
 - `POST /v2/jobs`
 - `POST /v2/jobs/{jobId}/submit`
